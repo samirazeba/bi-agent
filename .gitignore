@@ -1,2 +1,41 @@
+# Environment & Credentials
 .env
+.env.local
+.env.*.local
+
+# Virtual Environment
 venv/
+env/
+ENV/
+
+# IDE & Local Settings
+.claude/
+.claude/
+*.code-workspace
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# MCP Configuration
+.mcp.json
+
+# Data Files (contains PII)
+HRDataset_v14.csv
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+BI_PROJECT_LOG.md
