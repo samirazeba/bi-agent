@@ -20,13 +20,14 @@ ORDER BY table_name, ordinal_position;
 # Schema (star schema, semi-additive fact)
 
 `fact_employment` — one row per employee (point-in-time snapshot). Joins to `dim_employee`,
-`dim_department`, `dim_position`, `dim_manager` (manager_key may be NULL — some employees
-have no manager on record, e.g. Webster Butler), `dim_performance`, `dim_employment_status`,
+`dim_department`, `dim_position`, `dim_manager` (manager_key is nullable; no rows are NULL —
+the ETL backfills a blank source `ManagerID` from `ManagerName`), `dim_performance`, `dim_employment_status`,
 `dim_recruitment_source`, `dim_term_reason` (NULL while active), and `dim_date` role-played
-twice (`hire_date_key`, `term_date_key` — alias as `hd`/`td`, LEFT JOIN `td`).
+three times (`hire_date_key`, `termination_date_key`, `last_review_date_key` — alias hire/term
+as `hd`/`td`, LEFT JOIN `td`). There is no `term_date_key` column; the fact's PK is `fact_key`.
 
 **All fact measures are semi-additive** (salary, engagement_survey, emp_satisfaction,
-special_projects, days_late_last30, absences): use `AVG()`/`COUNT()`, never `SUM()`.
+special_projects_count, days_late_last30, absences): use `AVG()`/`COUNT()`, never `SUM()`.
 
 # Business definitions — use exactly
 
@@ -34,8 +35,8 @@ special_projects, days_late_last30, absences): use `AVG()`/`COUNT()`, never `SUM
 |---|---|
 | Active headcount | `is_terminated = FALSE` |
 | Attrition rate | `COUNT(*) FILTER (WHERE is_terminated)::numeric / COUNT(*) * 100`, rounded to 2dp, shown as % |
-| Voluntary / involuntary attrition | `employment_status = 'Voluntarily Terminated'` / `'Terminated for Cause'` |
-| Tenure (years) | `EXTRACT(EPOCH FROM (COALESCE(term_date, CURRENT_DATE) - hire_date)) / 86400 / 365.25`, 1dp |
+| Voluntary / involuntary attrition | `employment_status = 'Voluntarily Terminated'` / `'Terminated For Cause'` — note the capital **F**; the lowercase form matches no rows and silently returns 0.00% |
+| Tenure (years) | `(COALESCE(td.full_date, CURRENT_DATE) - hd.full_date)::numeric / 365.25`, 1dp. Postgres date-minus-date returns **integer days**, so `EXTRACT(EPOCH FROM ...)` errors here. Do not use `fact_employment.tenure_days`: it is frozen at ETL time and is stale for active employees. |
 | Average salary / engagement / satisfaction | `AVG()`, never `SUM()` — 2dp |
 | Performance order (low→high) | PIP < Needs Improvement < Fully Meets < Exceeds — use a `CASE` to sort |
 | Diversity hire | `from_diversity_job_fair = TRUE` |

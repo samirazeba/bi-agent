@@ -116,18 +116,35 @@ def load_csv() -> pd.DataFrame:
     df["Department"]        = df["Department"].str.strip()
     df["Position"]          = df["Position"].str.strip()
 
-    # 3. Null-out "still employed" sentinels
+    # 3. Backfill blank ManagerID from ManagerName. Some source rows name a
+    #    manager but leave the ID empty; without this they load as NULL even
+    #    though the manager is known. Only blanks are filled, so the arbitrary
+    #    pick for names sharing several IDs (Brandon R. Leblanc, Michael
+    #    Albert) never applies — the affected rows are all Webster Butler.
+    name_to_id = (df.dropna(subset=["ManagerID"])
+                    .drop_duplicates("ManagerName")
+                    .set_index("ManagerName")["ManagerID"])
+    mapped = df["ManagerName"].map(name_to_id)
+    backfilled = df["ManagerID"].isna() & mapped.notna()
+    df["ManagerID"] = df["ManagerID"].fillna(mapped)
+    if backfilled.any():
+        print(f"  backfilled ManagerID from ManagerName: {backfilled.sum()} rows")
+    still_blank = df["ManagerID"].isna().sum()
+    if still_blank:
+        print(f"  NOTE: {still_blank} rows still have no manager — loading as NULL")
+
+    # 4. Null-out "still employed" sentinels
     na_sentinels = ["N/A-StillEmployed", "N/A-Stillemployed", ""]
     df["DateofTermination"] = df["DateofTermination"].replace(na_sentinels, pd.NA)
     df["TermReason"]        = df["TermReason"].replace(na_sentinels, pd.NA)
 
-    # 4. Parse dates into Python date objects (stored in new columns, no leading _)
+    # 5. Parse dates into Python date objects (stored in new columns, no leading _)
     df["dob_parsed"]    = df["DOB"].apply(parse_date)
     df["hire_date"]     = df["DateofHire"].apply(parse_date)
     df["term_date"]     = df["DateofTermination"].apply(parse_date)
     df["review_date"]   = df["LastPerformanceReview_Date"].apply(parse_date)
 
-    # 5. Derived / computed fields
+    # 6. Derived / computed fields
     df["age_at_hire"] = df.apply(
         lambda r: age_years(r["dob_parsed"], r["hire_date"]), axis=1
     ).astype("Int64")   # nullable integer
@@ -140,7 +157,7 @@ def load_csv() -> pd.DataFrame:
 
     df["is_terminated"] = df["Termd"].astype(bool)
 
-    # 6. Deduplicate employees (keep last occurrence just in case)
+    # 7. Deduplicate employees (keep last occurrence just in case)
     dupes = df.duplicated(subset=["EmpID"]).sum()
     if dupes:
         print(f"  WARNING: {dupes} duplicate EmpID rows — keeping last")
@@ -330,7 +347,8 @@ def load_fact(conn, df: pd.DataFrame, maps: dict):
             special_projects_count, days_late_last30, absences,
             age_at_hire, tenure_days, is_terminated
         ) VALUES %s
-        ON CONFLICT (employee_key) DO NOTHING
+        ON CONFLICT (employee_key) DO UPDATE SET
+            manager_key = EXCLUDED.manager_key
     """
 
     total = len(rows)
