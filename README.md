@@ -1,105 +1,140 @@
-# Online Retail Data Warehouse ETL
+# HR Workforce Analytics BI Agent
 
-This project implements a Star Schema data warehouse using PostgreSQL and a Python-based ETL process for the "Online Retail" dataset.
+A BI solution for non-technical HR managers, built on a PostgreSQL star-schema data
+warehouse (hosted on Supabase) with Apache Superset dashboards and a Claude Code agent
+that answers ad-hoc workforce questions in natural language.
+
+The agent reads `CLAUDE.md` — an analyst persona encoding the schema, the business
+definitions (attrition, tenure, active headcount), and SQL/visualization rules — and
+reaches the warehouse and Superset through MCP servers configured in `.mcp.json`.
 
 ## Project Structure
 
-- `OnlineRetail.csv`: Source dataset containing transactions.
-- `etl_process.py`: Main ETL script (Extract, Transform, Load).
-- `.env`: Database connection credentials.
-- `requirements.txt`: Python dependencies.
+- `HRDataset_v14.csv` — source dataset, 311 employees (one row per employee).
+- `etl_process.py` — ETL script (extract, clean, load into the star schema).
+- `CLAUDE.md` — agent instructions: schema, business rules, output format.
+- `.mcp.json` — MCP server config (`postgres` for the warehouse, `superset` for charts).
+- `.env` — database credentials (not committed; see `.env.example`).
+- `BI_PROJECT_LOG.md` — build log: design decisions, issues hit, and how they were resolved.
+- `requirements.txt` — Python dependencies.
 
 ## Star Schema Design
 
-The data is organized into a Star Schema for optimized analytical querying:
+A star schema with a **point-in-time snapshot fact** at employee grain:
 
-- **Fact Table**: `fact_sales` (measures: quantity, unit_price, total_amount)
-- **Dimension Tables**:
-  - `dim_product`: Product descriptions and stock codes.
-  - `dim_customer`: Customer IDs and geographical information.
-  - `dim_date`: Granular time dimension (year, month, day, quarter, hour, day of week).
+- **Fact table**: `fact_employment` (311 rows — 207 active, 104 terminated).
+  Measures: `salary`, `engagement_survey`, `emp_satisfaction`, `special_projects_count`,
+  `days_late_last30`, `absences`, plus derived `age_at_hire`, `tenure_days`, `is_terminated`.
+- **Dimensions**: `dim_employee`, `dim_department`, `dim_position`, `dim_manager`
+  (nullable), `dim_performance`, `dim_employment_status`, `dim_recruitment_source`,
+  `dim_term_reason` (NULL while active), and `dim_date` — role-played three times as
+  `hire_date_key`, `termination_date_key`, and `last_review_date_key`.
+
+Two properties drive most of the query rules in `CLAUDE.md`:
+
+- **All fact measures are semi-additive.** They describe a snapshot, not a flow, so they
+  are aggregated with `AVG()`/`COUNT()` — never `SUM()`.
+- **`tenure_days` is frozen at ETL time.** It is correct for terminated employees but
+  stale for active ones, so live tenure is computed from the date dimension instead:
+  `(COALESCE(td.full_date, CURRENT_DATE) - hd.full_date) / 365.25`.
 
 ## Prerequisites
 
 - Python 3.10+
-- PostgreSQL database
-- Virtual environment (recommended)
+- Access to the Supabase PostgreSQL warehouse
+- Docker (for the local Superset stack)
 
-## Setup Instructions
+## Setup
 
-1. **Install Dependencies**:
+1. **Install dependencies**:
    ```bash
    pip install -r requirements.txt
    ```
 
-2. **Configure Environment**:
-   Create a `.env` file in the root directory with your PostgreSQL credentials:
+2. **Configure environment** — copy `.env.example` to `.env` and fill in your credentials:
    ```env
-   POSTGRES_HOST=your_host
+   POSTGRES_HOST=your-supabase-host.pooler.supabase.com
    POSTGRES_PORT=5432
-   POSTGRES_DATABASE=online-retail-dw
-   POSTGRES_USER=your_user
-   POSTGRES_PASSWORD=your_password
+   POSTGRES_DATABASE=postgres
+   POSTGRES_USER=postgres.your-project-id
+   POSTGRES_PASSWORD=your-secure-password
    ```
 
-3. **Run ETL Process**:
-   Execute the Python script to clean the data and populate the database:
+3. **Run the ETL** (only needed to (re)populate the warehouse — the data is already loaded):
    ```bash
    python etl_process.py
    ```
 
-## Built with Gemini CLI
+## ETL Notes
 
-This project was developed using the Gemini CLI with the PostgreSQL extension.
+The script cleans the source CSV before loading: it strips and normalises casing across
+string columns, parses the mixed date formats (`M/D/YYYY`, `MM/DD/YY`), nulls out the
+`N/A-StillEmployed` sentinels in termination date and reason, deduplicates on `EmpID`,
+and derives `age_at_hire`, `tenure_days`, and `is_terminated`.
 
-### PostgreSQL Extension Configuration
+Two source-data quirks are handled explicitly:
 
-The Gemini CLI uses the following environment variables to interact with the database. These should be set in your terminal session or stored in a `.env` file (the CLI automatically detects local `.env` files).
+- **Blank `ManagerID`** — some rows name a manager but leave the ID empty. These are
+  backfilled from `ManagerName`, so a known manager isn't loaded as NULL. Employees with
+  no manager at all load as NULL (`manager_key` is nullable by design).
+- **Unresolved surrogates** — rows whose non-nullable dimension keys can't be resolved are
+  skipped with a warning rather than loaded incomplete.
 
-```bash
-export POSTGRES_HOST="your-db-host"
-export POSTGRES_PORT="5432"
-export POSTGRES_DATABASE="online-retail-dw"
-export POSTGRES_USER="your-user"
-export POSTGRES_PASSWORD="your-password"
-```
+Loads are **idempotent**: dimensions use `ON CONFLICT DO NOTHING` (or `DO UPDATE` for
+`dim_employee`, to refresh demographics), and the fact table upserts on a unique
+`employee_key`. Rows are inserted in batches of 500 via `execute_values`.
 
-### Example Development Prompts
+## Dashboards
 
-Here is the sequence of prompts used to generate this project:
+Three Superset dashboards run against the warehouse, all backed by the `hr_employee_flat`
+virtual dataset (the star schema flattened to employee grain, PII excluded):
 
-#### 1. Data Analysis & Schema Generation
-- `analyze first 5 lines of the @OnlineRetail.csv file and create me a start schema for the data warehouse. create dim_product, dim_date, dim_customer and fact_sales tables.`
-- `implement this schema using postgres extension`
-- `generate a python ETL script named etl_process.py that uses pandas and psycopg2 to load OnlineRetail.csv into the postgres tables. handle deduplication, null customer IDs, and use surrogate keys for the fact table. implement batching and idempotency with ON CONFLICT.`
+| Dashboard | Contents |
+|---|---|
+| **Executive Overview** | KPI row (active headcount, attrition rate, average salary, average engagement) plus headcount and attrition by department, performance distribution, and hires vs. terminations by year. |
+| **Operational Deep-Dive** | Tenure by department, headcount and engagement by manager, absences and late days, salary quartiles by position, performance heatmap, and a row-level employee table (active only). |
+| **Attrition / Anomaly Monitor** | Voluntary vs. involuntary attrition, terminations by quarter, attrition by recruitment source and by manager, top termination reasons, and diversity-hire comparison. |
 
-#### 2. Superset Dashboard Implementation
-- `use superset mcp and list me datasources avaiable`
-- `I want you to use superset MCP server to connect to superset. Analyze database Online-Retail-DW and generate me a plan for executive dashboard design`
-- `Dont use @OnlineRetail.csv use online-retail-dw database where data is loaded. I want you to design dashboard with postgress connection and SQL queries there`
-- `Use this plan and implement this dashboard in apache superset via MCP`
-- `the chart revenue by country is not rendering its throwing error An error occurred while rendering the visualization: Error: Item with key "bar" is not registered.`
-- `can you fix Hourly Sales Volume chart to use x-axis hour`
-- `fix revenue by country chart to use map to show amounts per countries`
-- `fix the chart "Top 10 Products by Revenue" to use horizontal bar chart.`
-- `I got this error "Duplicate column/metric labels: "product_description". Please make sure all columns and metrics have a unique label."`
-- `create me a chart of treemap for products distribution in online retail datasource using apache superset mcp`
-- `update readme.md file with all prompts used in this conversation`
+Baseline figures, queried live: active headcount **207**, overall attrition **33.44%**
+(voluntary 28.30%, involuntary 4.50%), average active salary **$70,694.03**, average
+active engagement **4.12**.
 
-#### 3. Data Lake Implementation
+## Running the Demo
 
-- I want to expand online-retail-dw with additional table that provides info to the dim_products table. New table should contain reference to product, date and recommendation columns. 
-   Use postgress MCP to upgrade the databse structure   
+1. **Start Superset** (from the `superset/` directory at the repo root):
+   ```bash
+   docker compose -f docker-compose-image-tag.yml up -d
+   ```
+   Then open <http://localhost:8088> and log in. The three dashboards are at
+   `/superset/dashboard/10/` (Executive Overview), `/11/` (Operational Deep-Dive), and
+   `/12/` (Attrition / Anomaly Monitor).
 
-- for top 10 selling products in dim_products table do a search on web using brave search api mcp server and gather intelligence about them. Save the results into product_search.txt   
-   file    
+2. **Start the agent** — from this directory, so that `CLAUDE.md` and `.mcp.json` are
+   picked up:
+   ```bash
+   cd bi-agent
+   claude
+   ```
+   Then ask a workforce question in plain English, for example:
+   - *"What's the attrition rate by recruitment source, and which source has the best retention?"*
+   - *"Compare average tenure between diversity job fair hires and everyone else."*
 
-- use the @product_search.txt and create etl_process2.py script that will load the recommedations from the txt file into dim_product_recommendations table. If there is missing data do 
-   another brave search to gather all necessary intelligence. 
-   
-- 
-## Key Features
+   The agent verifies the schema against `information_schema` before its first query, runs
+   real SQL, and answers with the query plus a plain-English summary for a non-technical
+   reader.
 
-- **Idempotent Loads**: Uses `ON CONFLICT` clauses to prevent duplicate data if the script is run multiple times.
-- **Data Cleaning**: Handles missing customer IDs, deduplicates records, and calculates `total_amount`.
-- **Batch Processing**: Inserts data in batches of 1000 rows for better performance and memory management.
+## Known Caveats
+
+- `fact_employment` is a **snapshot, not a periodic fact**, so "attrition over time" is
+  approximated by termination-event counts rather than a true rolling rate.
+- **Small-sample groups** to flag if cited: Executive Office (n=1), Software Engineering
+  and Admin Offices (n=10 each), Diversity Job Fair hires (n=29), Website (n=13),
+  On-Line Web Application (n=1).
+- **Known data-quality issue**: `fact_employment.is_terminated` disagrees with
+  `dim_employment_status.is_terminated` on 2 of 311 rows. Flagged, not corrected — the
+  project is read-only by default and data isn't modified without confirmation.
+- Involuntary attrition matches `'Terminated For Cause'` — **capital F**. The lowercase
+  form matches no rows and silently returns 0.00%.
+
+See `BI_PROJECT_LOG.md` for the full build history, including the Superset rebuild after
+metadata loss and the issues resolved along the way.
